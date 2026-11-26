@@ -1,0 +1,1 @@
+# Configuración del state remoto (S3 + DynamoDB locking)

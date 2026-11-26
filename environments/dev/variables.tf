@@ -1,0 +1,1 @@
+# Variables tipadas del entorno (env, region, vpc_cidr, etc.)

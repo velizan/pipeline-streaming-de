@@ -1,0 +1,1 @@
+# Salidas consolidadas (vpc_id, subnet_ids, role_arns)
