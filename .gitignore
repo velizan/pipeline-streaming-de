@@ -16,3 +16,7 @@ terraform.rc
 .env
 checkpoints/
 venv/
+
+# Archivo de estructura
+
+estructura.txt
