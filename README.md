@@ -2,45 +2,46 @@
 
 Plataforma de ingeniería de datos diseñada bajo principios de **DataOps** e **Infraestructura como Código (IaC)** para la ingesta y procesamiento de eventos en tiempo real con baja latencia (Amazon Kinesis, Apache Flink y Data Lakehouse en S3).
 
-> **Estado actual — Pre-entrega 1: Infraestructura Base con Entorno de Desarrollo e IAM Core**
-> Esta primera etapa establece los cimientos de gobernanza, aislamiento de red, control de identidades (mínimo privilegio) y gestión de estado remoto sobre los cuales se desplegarán los servicios de streaming y almacenamiento en entregas posteriores.
+* **Pre-entrega 1 (Infraestructura Base e IAM Core):**  Esta primera etapa establece los cimientos de gobernanza, aislamiento de red, control de identidades (mínimo privilegio) y gestión de estado remoto sobre los cuales se desplegarán los servicios de streaming y almacenamiento en entregas posteriores. Red privada aislada (VPC, subredes privadas, *S3 Gateway Endpoint*), roles IAM bajo el principio de mínimo privilegio y backend remoto en S3 con bloqueo en DynamoDB.
 
+* **Pre-entrega 2 (Ingesta Real-Time):** Backbone de streaming con **Amazon Kinesis Data Streams** (*Provisioned*), entrega gestionada hacia la capa *Bronze* en S3 mediante **Kinesis Data Firehose**, cifrado KMS, observabilidad con CloudWatch y productor simulado en Python (`boto3`).
 ---
 
-## Arquitectura Desplegada (Pre-entrega 1)
+## Arquitectura Desplegada 
 
 Toda la infraestructura de AWS se emula localmente mediante **LocalStack** (`http://localhost:4566`), utilizando código Terraform estándar y modularizado, listo para ser promovido a entornos productivos (`dev`, `staging`, `prod`).
 
 ```text
 +-----------------------------------------------------------------------------------+
-|                        ENTORNO LOCAL (Docker Compose)                             |
+|                              Entorno Local (Docker)                               |
 |                                                                                   |
-|  +-----------------------------+   +-------------------------------------------+  |
-|  |     Backend Remoto IaC      |   |       Data VPC (10.0.0.0/16)              |  |
-|  |                             |   |       DNS Support & Hostnames: ON         |  |
-|  |  +-----------------------+  |   |                                           |  |
-|  |  | S3: tf-state-dev      |  |   |  +-----------------+ +-----------------+  |  |
-|  |  | (SSE + Versioning)    |  |   |  | Private Subnet  | | Private Subnet  |  |  |
-|  |  +-----------------------+  |   |  | 10.0.1.0/24     | | 10.0.2.0/24     |  |  |
-|  |  +-----------------------+  |   |  | (us-east-1a)    | | (us-east-1b)    |  |  |
-|  |  | DynamoDB: tf-locks    |  |   |  +--------+--------+ +--------+--------+  |  |
-|  |  | (State Locking)       |  |   |           |                   |           |  |
-|  |  +-----------------------+  |   |  +--------v--------+ +--------v--------+  |  |
-|  +-----------------------------+   |  | Route Table A   | | Route Table B   |  |  |
-|                                    |  +--------+--------+ +--------+--------+  |  |
-|  +-----------------------------+   |           |                   |           |  |
-|  |     Gobernanza IAM Core     |   |           +---------+---------+           |  |
-|  |                             |   |                     |                     |  |
-|  |  * Execution Role           |   |           +---------v---------+           |  |
-|  |    (Flink / Lambda)         |   |           | S3 Gateway        |           |  |
-|  |    - S3 granular (prefix)   |   |           | Endpoint          |           |  |
-|  |    - Kinesis + EFO + KMS    |   |           +---------+---------+           |  |
-|  |                             |   |                     | (Tráfico privado)   |  |
-|  |  * Control Plane Audit Role |   +---------------------|---------------------+  |
-|  |    - ReadOnly metadatos     |                         v                        |
-|  +-----------------------------+               [ Amazon S3 Service ]              |
+|  +-----------------------+       put_record / put_records (PartitionKey)          |
+|  | Productores Simulados | -----------------------------------------------+       |
+|  | - AWS CLI             |                                                |       |
+|  | - Python (Boto3)      |                                                v       |
+|  +-----------------------+                        +----------------------------+  |
+|                                                   | Kinesis Data Stream        |  |
+|  +-----------------------+                        | (telemetry-events-dev)     |  |
+|  | CloudWatch Alarms     | <--- Métricas -------- | - Modo: PROVISIONED        |  |
+|  | - Read/Write Throttle |                        | - Shards: 2 (2 MB/s)       |  |
+|  +-----------------------+                        | - Cifrado: KMS             |  |
+|                                                   +----------------------------+  |
+|                                                                  |                |
+|                                                                  v                |
+|  +----------------------------------------+       +----------------------------+  |
+|  | VPC Privada (10.0.0.0/16)              |       | Kinesis Data Firehose      |  |
+|  | - Subredes Privadas (us-east-1a / 1b)  |       | (dev-telemetry-...-firehose|  |
+|  | - S3 Gateway Endpoint                  |       | - Buffer: 5 MB / 60 seg    |  |
+|  +----------------------------------------+       +----------------------------+  |
+|                     |                                            |                |
+|                     | Tráfico interno                            | Prefijo        |
+|                     v                                            v                |
+|  +-----------------------------------------------------------------------------+  |
+|  | Amazon S3 — Data Lakehouse (lakehouse-streaming-dev)                        |  |
+|  | Capa Bronze: ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/...       |  |
+|  +-----------------------------------------------------------------------------+  |
 |                                                                                   |
-|  Servicios adicionales en stack: PostgreSQL 16 (:5432) | Apache Flink 1.20 (:8081)|
+|  Backend Terraform: S3 (tf-state-dev) + DynamoDB (tf-locks)                       |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -52,32 +53,41 @@ El código sigue el patrón de **composición por entornos** y **módulos reutil
 
 ```text
 .
-├── .env                        # (Local - ignorado por Git) Token LOCALSTACK_AUTH_TOKEN
-├── .gitignore                  # Excluye .env, venv/, .terraform/, *.tfstate*, checkpoints/
-├── README.md                   # Documentación técnica y guía de despliegue
-├── PLAN_OUTPUT.md              # Evidencias de ejecución (plan, apply y VPC endpoint)
-├── docker-compose.yml          # Orquestación local (LocalStack, PostgreSQL, Flink)
+├── .env                          # (Local - ignorado por Git) Token LOCALSTACK_AUTH_TOKEN
+├── .gitignore                    # Excluye .env, venv/, .terraform/, *.tfstate*, checkpoints/
+├── README.md                     # Documentación técnica, despliegue y evidencias
+├── PLAN_OUTPUT.md                # Evidencias de ejecución (plan, apply y VPC endpoint)
+├── docker-compose.yml            # Orquestación local (LocalStack, PostgreSQL, Flink)
+├── requirements.txt              # Dependencias Python (boto3, terraform-local)
 │
 ├── environments/
-│   └── dev/                    # Punto de entrada y estado aislado para desarrollo
-│       ├── backend.tf          # Configuración de state remoto en S3 + locking en DynamoDB
-│       ├── provider.tf         # Provider AWS (~> 5.0), Terraform >= 1.5.0 y default_tags
-│       ├── main.tf             # Instanciación de los módulos network e identity
-│       ├── variables.tf        # Variables tipadas con bloques validation
-│       ├── outputs.tf          # Salidas consolidadas para futuras etapas
-│       ├── terraform.tfvars    # Parámetros concretos del entorno dev
-│       └── .terraform.lock.hcl # Bloqueo de versiones de providers para consistencia en equipo
+│   └── dev/                      # Punto de entrada y estado aislado para desarrollo
+│       ├── backend.tf            # Configuración de state remoto en S3 + locking en DynamoDB
+│       ├── provider.tf           # Provider AWS (~> 5.0), Terraform >= 1.5.0 y default_tags
+│       ├── main.tf               # Instanciación de módulos network, kinesis, identity y S3
+│       ├── variables.tf          # Variables tipadas con bloques validation
+│       ├── outputs.tf            # Salidas consolidadas del entorno dev
+│       ├── terraform.tfvars      # Parámetros concretos del entorno dev
+│       └── .terraform.lock.hcl   # Bloqueo de versiones de providers
 │
-└── modules/                    # Bloques de infraestructura reutilizables
-    ├── network/                # Capa de red privada aislada
-    │   ├── main.tf
-    │   ├── variables.tf
-    │   └── outputs.tf
-    │
-    └── identity/               # Capa de seguridad y matriz IAM Core
-        ├── main.tf
-        ├── variables.tf
-        └── outputs.tf
+├── modules/                      # Bloques de infraestructura reutilizables
+│   ├── network/                  # Capa de red privada aislada (VPC, Subnets, S3 Endpoint)
+│   │   ├── main.tf
+│   │   ├── variables.tf
+│   │   └── outputs.tf
+│   │
+│   ├── identity/                 # Capa de seguridad y matriz IAM Core
+│   │   ├── main.tf
+│   │   ├── variables.tf
+│   │   └── outputs.tf
+│   │
+│   └── kinesis/                  # Capa de ingesta real-time (KDS, Firehose, KMS, Alarms)
+│       ├── main.tf
+│       ├── variables.tf
+│       └── outputs.tf
+│
+└── producers/
+    └── kinesis_producer.py       # Productor Boto3 de telemetría (batching y conteo de shards)
 ```
 
 ---
@@ -202,6 +212,11 @@ Implementa el principio de mínimo privilegio y la separación estricta entre *D
 - **`aws_iam_policy.flink_kinesis_consumer`**: política para consumo avanzado de Kinesis Data Streams (`GetRecords`, `GetShardIterator`, `DescribeStream`, `ListShards`), *Enhanced Fan-Out* (`SubscribeToShard`, `DescribeStreamConsumer`) y descifrado KMS (`kms:Decrypt`, `kms:GenerateDataKey` condicionado a `kms:ViaService`).
 - **`aws_iam_role.control_plane_audit` y `aws_iam_policy.control_plane_readonly`**: rol de auditoría con *Trust Policy* vinculada dinámicamente al `account_id` actual y política personalizada limitada a metadatos de lectura (`iam:Get*`, `iam:List*`, `ec2:Describe*`, `s3:GetBucket*`, `kinesis:ListStreams`), bloqueando cualquier acceso a datos de negocio.
 
+### Módulo de Ingesta Real-Time (`modules/kinesis`)
+* **Diseño de Capacidad (Shards):** Para soportar un *throughput* objetivo de entrada de **2 MB/s** en modo `PROVISIONED` (donde cada shard admite hasta **1 MB/s** o **1.000 registros/s** de escritura y **2 MB/s** de lectura), se dimensionó el stream `telemetry-events-dev` con **`shard_count = 2`**, alcanzando **2 MB/s** (2.000 reg/s) de ingesta agregada y **4 MB/s** de salida.
+* **Seguridad y Observabilidad:** Cifrado en reposo mediante clave dedicada de **AWS KMS** (`aws_kms_key`), métricas habilitadas a nivel de shard (`IncomingBytes`, `IncomingRecords`, `WriteProvisionedThroughputExceeded`, `ReadProvisionedThroughputExceeded`, `IteratorAgeMilliseconds`) y alarmas de **CloudWatch** para detectar saturación (*throttling*).
+* **Entrega a S3 (Capa Bronze):** **Kinesis Data Firehose** (`dev-telemetry-events-dev-firehose`) conectado al stream como origen y volcando lotes hacia `s3://lakehouse-streaming-dev/ingesta/` con *buffering* de `5 MB` o `60 segundos`.
+
 ---
 
 ## Verificación y Evidencias
@@ -223,16 +238,86 @@ Las salidas completas de `tflocal plan`, `tflocal apply` y `describe-vpc-endpoin
 
 ---
 
-## Limpieza del Entorno
+## Validación de Ingesta Real-Time (Pre-entrega 2)
 
-Para destruir la infraestructura gestionada por Terraform y detener los contenedores locales:
+### 1. Prueba unitaria de evento mediante AWS CLI
+Comando ejecutado para enviar un registro de prueba al stream `telemetry-events-dev` utilizando una *Partition Key* explícita:
 
 ```bash
-# 1. Eliminar los recursos de AWS en LocalStack (desde environments/dev)
+aws --endpoint-url=http://localhost:4566 kinesis put-record \
+  --stream-name telemetry-events-dev \
+  --partition-key "user-001" \
+  --cli-binary-format raw-in-base64-out \
+  --data '{"event_id":"test-1","user_id":"user-001","action":"login","ts":"2026-12-09T20:55:00Z"}'
+```
+
+**Salida obtenida:**
+```json
+{
+    "ShardId": "shardId-000000000000",
+    "SequenceNumber": "49680994581010805175347989393684645644029860963789307906",
+    "EncryptionType": "KMS"
+}
+```
+
+### 2. Prueba de ingesta por lotes y distribución por `ShardId` (Python Boto3)
+Se ejecutó el productor simulado `producers/kinesis_producer.py` enviando **100 eventos** de telemetría de sensores mediante `put_records`, distribuidos entre **25 claves de partición distintas** (`user-001` a `user-025`) para evaluar el balanceo mediante hash MD5 y verificar la ausencia de *hot shards*:
+
+```bash
+python3 producers/kinesis_producer.py
+```
+
+**Salida en consola:**
+```text
+Stream destino: telemetry-events-dev
+Registros enviados exitosamente: 100/100 (Fallidos: 0)
+Claves de partición distintas utilizadas: 25 (user-001 .. user-025)
+```
+
+| ShardId | Registros Recibidos | Porcentaje (%) |
+| :--- | :---: | :---: |
+| `shardId-000000000000` | 60 | 60.0% |
+| `shardId-000000000001` | 40 | 40.0% |
+| **Total** | **100** | **100.0%** |
+
+### 3. Verificación de entrega de Firehose en S3
+Tras cumplirse el intervalo de *buffering* (`60 segundos`), se verificó la persistencia de los archivos generados por Kinesis Data Firehose dentro del bucket `lakehouse-streaming-dev` bajo el prefijo `ingesta/`:
+
+```bash
+aws --endpoint-url=http://localhost:4566 s3 ls s3://lakehouse-streaming-dev/ingesta/ --recursive
+```
+
+**Salida obtenida:**
+```text
+2026-12-10 00:35:00         87 ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/2026/12/10/00/dev-telemetry-events-dev-firehose-2026-12-10-00-35-00-05312d35-a567-40b9-9c31-e2ab863e82ad
+```
+
+> **Nota técnica sobre el prefijo en LocalStack:** En AWS real, Firehose interpola las expresiones dinámicas `!{timestamp:yyyy}`, `!{timestamp:MM}` y `!{timestamp:dd}` en tiempo de entrega. El emulador de Firehose en LocalStack (plan gratuito) conserva el prefijo personalizado de forma literal y concatena automáticamente la estructura temporal UTC (`YYYY/MM/DD/HH/`), confirmando la correcta integración entre Terraform, Kinesis, Firehose y S3.
+
+---
+
+## Verificación General y Limpieza del Entorno
+
+### Comandos adicionales de comprobación
+```bash
+# Outputs consolidados de Terraform
+cd environments/dev && tflocal output
+
+# Verificar S3 Gateway Endpoint
+aws --endpoint-url=http://localhost:4566 ec2 describe-vpc-endpoints --no-cli-pager
+
+# Verificar estado del stream de Kinesis y delivery stream de Firehose
+aws --endpoint-url=http://localhost:4566 kinesis describe-stream-summary --stream-name telemetry-events-dev
+aws --endpoint-url=http://localhost:4566 firehose list-delivery-streams
+```
+
+Las salidas completas de la infraestructura base (`tflocal plan`, `tflocal apply` y `describe-vpc-endpoints`) se encuentran documentadas en [PLAN_OUTPUT.md](./PLAN_OUTPUT.md).
+
+### Destruir la infraestructura y detener contenedores
+```bash
 cd environments/dev
 tflocal destroy
 
-# 2. Volver a la raíz y apagar los contenedores de Docker Compose
 cd ../..
 docker compose down
 ```
